@@ -2444,3 +2444,47 @@ class TestInferDtypeOptIn:
         )
         assert decoded.dtype == np.dtype("datetime64[ms]")
         assert_identical(decoded.compute(), expected.load())
+
+
+def _fail_on_catch_warnings(*args: object, **kwargs: object) -> None:
+    raise AssertionError("warnings.catch_warnings is not safe to use in threads")
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([0.0, 1.5, np.nan]),
+        np.array([np.nan, np.nan]),
+        np.array([0, 1], dtype="int32"),
+    ],
+    ids=["nan", "all-nan", "int"],
+)
+def test_decoding_does_not_change_warning_filters(
+    monkeypatch: pytest.MonkeyPatch, values: np.ndarray
+) -> None:
+    # catch_warnings changes the filters of the whole process, so decoding in
+    # several threads at once, e.g. with dask, could leave them changed
+    with monkeypatch.context() as patch:
+        patch.setattr(warnings, "catch_warnings", _fail_on_catch_warnings)
+        datetimes = decode_cf_datetime(values, "seconds since 2000-01-01")
+        timedeltas = decode_cf_timedelta(values, "seconds")
+
+    isnan = np.isnan(values)
+    np.testing.assert_array_equal(np.isnat(datetimes), isnan)
+    np.testing.assert_array_equal(np.isnat(timedeltas), isnan)
+
+
+@requires_cftime
+@pytest.mark.filterwarnings("always")
+def test_infer_dtype_from_metadata_does_not_change_warning_filters(
+    monkeypatch: pytest.MonkeyPatch, recwarn: pytest.WarningsRecorder
+) -> None:
+    # the dtype is first inferred from the dates 0 and 1, which are before the
+    # reform date, unlike the data: the warning about them must not be shown
+    variable = _time_variable(np.array([182_621, 182_622]), "days since 1500-01-01")
+    coder = CFDatetimeCoder(infer_dtype="metadata")
+    with monkeypatch.context() as patch:
+        patch.setattr(warnings, "catch_warnings", _fail_on_catch_warnings)
+        decoded = coder.decode(variable)
+    assert decoded.dtype == np.dtype("datetime64[ns]")
+    assert len(recwarn) == 0

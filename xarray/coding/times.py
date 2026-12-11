@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import re
-import warnings
 from collections.abc import Callable, Hashable
 from datetime import datetime, timedelta
 from functools import partial
@@ -342,10 +341,16 @@ def _decoded_dtype(
     calendar: str | None,
     use_cftime: bool | None,
     time_unit: PDDatetimeUnitOptions,
+    warn_on_cftime_fallback: bool = True,
 ) -> np.dtype:
     try:
-        result = decode_cf_datetime(
-            example_value, units, calendar, use_cftime, time_unit
+        result = _decode_cf_datetime(
+            example_value,
+            units,
+            calendar,
+            use_cftime,
+            time_unit,
+            warn_on_cftime_fallback=warn_on_cftime_fallback,
         )
     except Exception as err:
         calendar_msg = (
@@ -388,14 +393,15 @@ def _decode_cf_datetime_dtype_from_metadata(
 ) -> np.dtype | None:
     """Infer the decoded dtype from a synthetic ``[0, 1]``, or None if unsure."""
     try:
-        with warnings.catch_warnings():
+        dtype = _decoded_dtype(
+            np.array([0, 1]),
+            units,
+            calendar,
+            use_cftime,
+            time_unit,
             # this warning would describe the synthetic values, not the data
-            warnings.filterwarnings(
-                "ignore", "Unable to decode time axis", SerializationWarning
-            )
-            dtype = _decoded_dtype(
-                np.array([0, 1]), units, calendar, use_cftime, time_unit
-            )
+            warn_on_cftime_fallback=False,
+        )
     except ValueError:
         # e.g. "days since 2262-04-11": the synthetic dates overflow although
         # the stored ones may not
@@ -556,8 +562,8 @@ def _decode_datetime_with_pandas(
 
     _check_date_is_after_shift(ref_date, calendar)
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "invalid value encountered", RuntimeWarning)
+    # errstate, unlike warnings.catch_warnings, is safe to use in threads
+    with np.errstate(invalid="ignore"):
         if flat_num_dates.size > 0:
             # avoid size 0 datetimes GH1329
             _check_date_for_units_since_refdate(
@@ -608,6 +614,20 @@ def decode_cf_datetime(
     --------
     cftime.num2date
     """
+    return _decode_cf_datetime(
+        num_dates, units, calendar, use_cftime, time_unit, warn_on_cftime_fallback=True
+    )
+
+
+def _decode_cf_datetime(
+    num_dates,
+    units: str,
+    calendar: str | None,
+    use_cftime: bool | None,
+    time_unit: PDDatetimeUnitOptions,
+    *,
+    warn_on_cftime_fallback: bool,
+) -> np.ndarray:
     num_dates = to_numpy(num_dates)
     flat_num_dates = ravel(num_dates)
     if calendar is None:
@@ -634,7 +654,7 @@ def decode_cf_datetime(
             upper = cftype(2262, 4, 11, 23, 47, 16, 854775)
 
             if dates_min < border:
-                if _is_standard_calendar(calendar):
+                if _is_standard_calendar(calendar) and warn_on_cftime_fallback:
                     emit_user_level_warning(
                         "Unable to decode time axis into full "
                         "numpy.datetime64 objects, continuing using "
@@ -644,14 +664,15 @@ def decode_cf_datetime(
                         SerializationWarning,
                     )
             elif time_unit == "ns" and (dates_min < lower or dates_max > upper):
-                emit_user_level_warning(
-                    "Unable to decode time axis into full "
-                    "numpy.datetime64[ns] objects, continuing using "
-                    "cftime.datetime objects instead, reason: dates out "
-                    "of range. To silence this warning use a coarser resolution "
-                    "'time_unit' or specify 'use_cftime=True'.",
-                    SerializationWarning,
-                )
+                if warn_on_cftime_fallback:
+                    emit_user_level_warning(
+                        "Unable to decode time axis into full "
+                        "numpy.datetime64[ns] objects, continuing using "
+                        "cftime.datetime objects instead, reason: dates out "
+                        "of range. To silence this warning use a coarser resolution "
+                        "'time_unit' or specify 'use_cftime=True'.",
+                        SerializationWarning,
+                    )
             elif _is_standard_calendar(calendar):
                 dates = cftime_to_nptime(dates, time_unit=time_unit)
     elif use_cftime:
@@ -720,8 +741,7 @@ def _numbers_to_timedelta(
 
     # Cast input ordinals to integers and properly handle NaN/NaT
     # to prevent casting NaN to int
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
+    with np.errstate(invalid="ignore"):
         flat_num = flat_num.astype(np.int64)
     if nan.any():
         flat_num[nan] = np.iinfo(np.int64).min
@@ -743,11 +763,14 @@ def decode_cf_timedelta(
     # special case empty arrays
     is_empty_array = num_timedeltas.size == 0
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "All-NaN slice encountered", RuntimeWarning)
-        if not is_empty_array:
-            _check_timedelta_range(np.nanmin(num_timedeltas), unit, time_unit)
-            _check_timedelta_range(np.nanmax(num_timedeltas), unit, time_unit)
+    if not is_empty_array:
+        # like nanmin and nanmax, without their warning if all values are NaN
+        _check_timedelta_range(
+            np.fmin.reduce(num_timedeltas, axis=None), unit, time_unit
+        )
+        _check_timedelta_range(
+            np.fmax.reduce(num_timedeltas, axis=None), unit, time_unit
+        )
 
     timedeltas = _numbers_to_timedelta(
         num_timedeltas, unit, "s", "timedeltas", target_unit=time_unit

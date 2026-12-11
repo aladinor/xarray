@@ -32,6 +32,11 @@ Deprecations
 
 Bug Fixes
 ~~~~~~~~~
+- Decoding CF times and timedeltas no longer changes the warning filters of the
+  whole process while it runs. Decoding in several threads at once, e.g. with
+  dask's threaded scheduler, could leave filters behind that hid every later
+  ``RuntimeWarning``.
+  By `Alfonso Ladino <https://github.com/aladinor>`_.
 - Empty slices with a negative step, such as ``slice(1, 1, -1)``, on lazily indexed
   backend arrays now select nothing, as in NumPy, instead of raising ``IndexError``
   or selecting the whole axis (:issue:`11981`).
